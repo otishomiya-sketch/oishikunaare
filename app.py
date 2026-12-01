@@ -497,6 +497,27 @@ def report_outreach(event, demo_code, store_name=None):
         pass
 
 
+BOT_UA = re.compile(
+    r"bot|crawl|spider|slurp|facebookexternalhit|meta-external|headless|lighthouse|preview|"
+    r"python-requests|python-urllib|curl|wget|go-http-client|okhttp|scanner|monitor",
+    re.IGNORECASE,
+)
+
+
+def user_agent():
+    try:
+        return st.context.headers.get("User-Agent", "") or ""
+    except Exception:
+        return ""
+
+
+def is_bot():
+    """Link previews and safety scanners (Instagram, mail services) open sales links
+    within seconds of sending. They are not people, so they are left out of the counts."""
+    ua = user_agent()
+    return not ua or bool(BOT_UA.search(ua))
+
+
 def _post_visit(ref, token):
     try:
         requests.post(
@@ -514,6 +535,7 @@ def _post_visit(ref, token):
 # never waits for it.
 if (
     OUTREACH_TRACK_URL
+    and not is_bot()
     and st.session_state.get("outreach_ref")
     and not st.session_state.get("outreach_visit_sent")
 ):
@@ -561,6 +583,9 @@ def track(event, detail="", step_code=None):
         return
     reached.add(event)
     visit = st.session_state.setdefault("visit_id", uuid.uuid4().hex[:10])
+    if is_bot():
+        print(f"[bot] {visit} | {event} | {user_agent()[:160]}", flush=True)
+        return
     try:
         demo_quota.log_event(
             visit,
@@ -571,7 +596,8 @@ def track(event, detail="", step_code=None):
         pass
 
 
-track("open", st.query_params.get("code", "") and "コード付きのリンク")
+# The browser name goes with "open" so unknown automated visitors can be spotted later.
+track("open", (st.query_params.get("code", "") and "コード付きのリンク ") + user_agent()[:160])
 
 # LINE's in-app browser often cannot pick photos or save files (especially on
 # Android). `openExternalBrowser=1` is LINE's own switch to open a link in the
@@ -616,6 +642,29 @@ def finished_screen(title, body):
     st.stop()
 
 
+def outreach_shop_name():
+    """The store name the sales message was sent to, so the store only has to press the button."""
+    ref = st.session_state.get("outreach_ref")
+    if not ref or not OUTREACH_TRACK_URL:
+        return ""
+    if "outreach_name" not in st.session_state:
+        name = ""
+        token = str(st.secrets.get("OUTREACH_TRACK_TOKEN", "")).strip()
+        try:
+            r = requests.get(
+                OUTREACH_TRACK_URL.rsplit("/", 1)[0] + "/ref-name",
+                params={"ref": ref},
+                headers={"X-Track-Token": token} if token else {},
+                timeout=3,
+            )
+            if r.ok:
+                name = str(r.json().get("name") or "")[:40]
+        except (requests.RequestException, ValueError):
+            pass
+        st.session_state["outreach_name"] = name
+    return st.session_state["outreach_name"]
+
+
 def start_screen(message=None):
     track("start_screen", "コードが見つからない" if message else "")
     try:
@@ -635,14 +684,24 @@ def start_screen(message=None):
         st.info(message)
 
     store_limit = demo_quota.settings()["store_limit"]
+    known_name = outreach_shop_name()
     with st.form("register"):
-        st.markdown(
-            f'<div class="mpp-section">無料デモを始める</div>'
-            f'<div class="mpp-note">お店の名前を入れるだけで、すぐに使えます。1店あたり{store_limit}枚まで無料でお試しいただけます。</div>',
-            unsafe_allow_html=True,
-        )
-        name = st.text_input("お店の名前", max_chars=40, placeholder="例：カレーの店 たなか")
-        if st.form_submit_button("デモを始める", type="primary", width="stretch"):
+        if known_name:
+            st.markdown(
+                f'<div class="mpp-section">{html.escape(known_name)}さま専用の無料お試し</div>'
+                f'<div class="mpp-note">下のボタンを押すだけで始まります（会員登録・メールアドレス・アプリのインストールは不要です）。'
+                f'{store_limit}枚まで無料で、料金は一切かかりません。</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f'<div class="mpp-section">無料デモを始める</div>'
+                f'<div class="mpp-note">お店の名前を入れるだけで、すぐに使えます。1店あたり{store_limit}枚まで無料でお試しいただけます。</div>',
+                unsafe_allow_html=True,
+            )
+        name = st.text_input("お店の名前", value=known_name, max_chars=40, placeholder="例：カレーの店 たなか")
+        button = f"{store_limit}枚まで無料で試す" if known_name else "デモを始める"
+        if st.form_submit_button(button, type="primary", width="stretch"):
             if not name.strip():
                 track("register_empty")
                 st.error("お店の名前を入れてください。")
